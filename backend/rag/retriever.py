@@ -1,14 +1,20 @@
 import json
+import math
 import re
+from collections import Counter
 from hashlib import sha256
 from pathlib import Path
 from typing import Any, Optional
 from urllib.parse import urlparse
 from urllib.request import Request, urlopen
 
-import numpy as np
-from sklearn.feature_extraction.text import TfidfVectorizer
-from sklearn.metrics.pairwise import cosine_similarity
+try:
+    from sklearn.feature_extraction.text import TfidfVectorizer
+    from sklearn.metrics.pairwise import cosine_similarity
+except (ImportError, OSError) as e:
+    TfidfVectorizer = None
+    cosine_similarity = None
+    print(f"[Warning] scikit-learn/SciPy unavailable; using built-in TF-IDF: {e}")
 
 from config import (
     DOCS_DIR,
@@ -25,6 +31,74 @@ try:
     from pypdf import PdfReader
 except ImportError:  # pragma: no cover - dependency installation is environment-specific
     PdfReader = None
+
+
+class _FallbackTfidfVectorizer:
+    """Small pure-Python TF-IDF implementation for environments without SciPy."""
+
+    _STOP_WORDS = {
+        "a", "about", "above", "after", "again", "against", "all", "am", "an",
+        "and", "any", "are", "as", "at", "be", "because", "been", "before",
+        "being", "below", "between", "both", "but", "by", "can", "could", "did",
+        "do", "does", "doing", "down", "during", "each", "few", "for", "from",
+        "further", "had", "has", "have", "having", "he", "her", "here", "hers",
+        "herself", "him", "himself", "his", "how", "i", "if", "in", "into", "is",
+        "it", "its", "itself", "just", "me", "more", "most", "my", "myself",
+        "no", "nor", "not", "of", "off", "on", "once", "only", "or", "other",
+        "our", "ours", "ourselves", "out", "over", "own", "same", "she", "should",
+        "so", "some", "such", "than", "that", "the", "their", "theirs", "them",
+        "themselves", "then", "there", "these", "they", "this", "those", "through",
+        "to", "too", "under", "until", "up", "very", "was", "we", "were", "what",
+        "when", "where", "which", "while", "who", "whom", "why", "with", "would",
+        "you", "your", "yours", "yourself", "yourselves",
+    }
+
+    def __init__(self):
+        self.idf: dict[str, float] = {}
+
+    @classmethod
+    def _terms(cls, text: str) -> list[str]:
+        words = [
+            word for word in re.findall(r"(?u)\b\w\w+\b", text.lower())
+            if word not in cls._STOP_WORDS
+        ]
+        return words + [f"{left} {right}" for left, right in zip(words, words[1:])]
+
+    def _vectorize(self, terms: list[str]) -> dict[str, float]:
+        counts = Counter(term for term in terms if term in self.idf)
+        weights = {
+            term: (1 + math.log(count)) * self.idf[term]
+            for term, count in counts.items()
+        }
+        norm = math.sqrt(sum(weight * weight for weight in weights.values()))
+        if norm:
+            return {term: weight / norm for term, weight in weights.items()}
+        return {}
+
+    def fit_transform(self, corpus: list[str]) -> list[dict[str, float]]:
+        tokenized = [self._terms(document) for document in corpus]
+        document_frequency = Counter(
+            term for terms in tokenized for term in set(terms)
+        )
+        document_count = len(corpus)
+        self.idf = {
+            term: math.log((1 + document_count) / (1 + frequency)) + 1
+            for term, frequency in document_frequency.items()
+        }
+        return [self._vectorize(terms) for terms in tokenized]
+
+    def transform(self, documents: list[str]) -> list[dict[str, float]]:
+        return [self._vectorize(self._terms(document)) for document in documents]
+
+    @staticmethod
+    def cosine_similarities(
+        query_vector: dict[str, float],
+        document_vectors: list[dict[str, float]],
+    ) -> list[float]:
+        return [
+            sum(weight * vector.get(term, 0.0) for term, weight in query_vector.items())
+            for vector in document_vectors
+        ]
 
 
 class KnowledgeRetriever:
@@ -96,8 +170,8 @@ class KnowledgeRetriever:
         self.pdf_passages: list[dict[str, Any]] = []
         self.all_chunks: list[dict[str, Any]] = []
 
-        self.vectorizer: Optional[TfidfVectorizer] = None
-        self.tfidf_matrix = None
+        self.vectorizer: Optional[Any] = None
+        self.tfidf_matrix: Any = None
 
         self.load_and_index()
 
@@ -189,11 +263,14 @@ class KnowledgeRetriever:
         # Build Vectorizer
         corpus = [chunk["search_text"] for chunk in self.all_chunks]
         if corpus:
-            self.vectorizer = TfidfVectorizer(
-                ngram_range=(1, 2),
-                stop_words="english",
-                sublinear_tf=True
-            )
+            if TfidfVectorizer is None:
+                self.vectorizer = _FallbackTfidfVectorizer()
+            else:
+                self.vectorizer = TfidfVectorizer(
+                    ngram_range=(1, 2),
+                    stop_words="english",
+                    sublinear_tf=True
+                )
             self.tfidf_matrix = self.vectorizer.fit_transform(corpus)
             print(
                 f"[RAG] Successfully indexed {len(self.all_chunks)} knowledge chunks "
@@ -326,6 +403,11 @@ class KnowledgeRetriever:
             for alias in department_aliases
         ]
         for alias, dept_key in sorted(aliases, key=lambda item: len(item[0]), reverse=True):
+            if alias == "me" and normalized != "me" and not re.search(
+                r"\bme\s+(?:department|engineering|branch|course|program|programme|degree)\b",
+                normalized,
+            ):
+                continue
             if self._alias_matches(alias, normalized):
                 return dept_key
         return None
@@ -425,11 +507,24 @@ class KnowledgeRetriever:
             is_match = False
             if clean_q == clean_faq:
                 is_match = True
-            elif clean_q in ["mission", "what is mission", "what is the mission", "college mission", "sdit mission"] and "mission" in clean_faq and "vision" not in clean_faq:
+            elif (
+                clean_q in ["mission", "what is mission", "what is the mission", "college mission", "sdit mission"]
+                and re.search(r"\bmission\b", clean_faq)
+                and not re.search(r"\bvision\b", clean_faq)
+            ):
                 is_match = True
-            elif clean_q in ["vision", "what is vision", "what is the vision", "college vision", "sdit vision"] and "vision" in clean_faq and "mission" not in clean_faq:
+            elif (
+                clean_q in ["vision", "what is vision", "what is the vision", "college vision", "sdit vision"]
+                and re.search(r"\bvision\b", clean_faq)
+                and not re.search(r"\bmission\b", clean_faq)
+            ):
                 is_match = True
-            elif clean_q in ["history", "what is history", "what is the history", "college history", "sdit history"] and "history" in clean_faq and "mission" not in clean_faq and "vision" not in clean_faq:
+            elif (
+                clean_q in ["history", "what is history", "what is the history", "college history", "sdit history"]
+                and re.search(r"\bhistory\b", clean_faq)
+                and not re.search(r"\bmission\b", clean_faq)
+                and not re.search(r"\bvision\b", clean_faq)
+            ):
                 is_match = True
             elif any(w in clean_q for w in ["map", "googlemap"]) and any(w in clean_faq for w in ["map"]):
                 is_match = True
@@ -471,11 +566,19 @@ class KnowledgeRetriever:
 
         # 2. Vector search with TF-IDF cosine similarity
         query_vec = self.vectorizer.transform([trimmed_query])
-        similarities = cosine_similarity(query_vec, self.tfidf_matrix).flatten()
+        if isinstance(self.vectorizer, _FallbackTfidfVectorizer):
+            similarities = self.vectorizer.cosine_similarities(
+                query_vec[0], self.tfidf_matrix
+            )
+        else:
+            similarities = [
+                float(score)
+                for score in cosine_similarity(query_vec, self.tfidf_matrix)[0]
+            ]
 
         # 3. Combine vector similarity with lexical keyword coverage.
         query_words = set(re.findall(r"\w+", trimmed_query))
-        keyword_scores = np.zeros(len(self.all_chunks), dtype=float)
+        keyword_scores = [0.0] * len(self.all_chunks)
         for idx, chunk in enumerate(self.all_chunks):
             searchable_text = " ".join([
                 chunk.get("title", ""),
@@ -492,7 +595,10 @@ class KnowledgeRetriever:
 
         # Vector similarity handles related phrasing; lexical coverage protects
         # exact codes, years, branch names, and PDF page-specific terminology.
-        boosted_scores = (0.65 * similarities) + (0.35 * keyword_scores)
+        boosted_scores = [
+            0.65 * similarities[idx] + 0.35 * keyword_scores[idx]
+            for idx in range(len(self.all_chunks))
+        ]
 
         # 4. Apply keyword bonuses and single-topic disambiguation
 
@@ -581,7 +687,11 @@ class KnowledgeRetriever:
                     boosted_scores[idx] -= 0.35
 
         # Sort indices by score descending
-        sorted_indices = np.argsort(boosted_scores)[::-1]
+        sorted_indices = sorted(
+            range(len(boosted_scores)),
+            key=lambda idx: boosted_scores[idx],
+            reverse=True,
+        )
         if target_department:
             department_indices = []
             for idx in sorted_indices:
@@ -597,7 +707,7 @@ class KnowledgeRetriever:
                     department_indices.append(int(idx))
 
             if department_indices:
-                sorted_indices = np.array(department_indices)
+                sorted_indices = department_indices
 
         if is_event_query:
             official_event_indices = [
@@ -605,7 +715,7 @@ class KnowledgeRetriever:
                 if chunk.get("category") == "events"
                 and "official events" in chunk.get("title", "").lower()
             ]
-            sorted_indices = np.array(
+            sorted_indices = (
                 official_event_indices
                 + [idx for idx in sorted_indices if idx not in official_event_indices]
             )

@@ -10,7 +10,7 @@ Designed to power the **SDIT SmartBot** chat application.
 
 - **FastAPI Core**: Ultra-fast, async-ready REST API with automatic interactive docs (`/docs`).
 - **Dual-Mode AI Response Engine**:
-  - **Local Intelligent Retriever Mode (Default)**: Uses TF-IDF semantic indexing, n-gram matching, and structured extraction to answer questions 100% offline with zero API keys or external fees.
+  - **Local Intelligent Retriever Mode (Default)**: Uses TF-IDF semantic indexing, n-gram matching, and structured extraction to answer questions 100% offline with zero API keys or external fees. A built-in pure-Python TF-IDF implementation is used when scikit-learn/SciPy is unavailable.
   - **Generative RAG Mode (Optional)**: Set `GEMINI_API_KEY` in `.env` to automatically generate conversational responses synthesized from SDIT facts using Google Gemini.
 - **Rich SDIT Datasets**: Covers admissions, degree programs (B.E., MBA, MCA), campus facilities, hostels, bus routes, placement training, recruiters, student clubs, cultural fest ('Sambram'), and official contacts.
 - **Frontend Compatible**: Pre-configured with CORS and data schemas matching the Next.js frontend (`POST /ask`).
